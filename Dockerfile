@@ -1,27 +1,32 @@
-FROM python:3.9-slim
+FROM python:3.11-slim
 
-# Устанавливаем системные зависимости для сборки пакетов с C/C++ расширениями
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    python3-dev \
-    cython3 \
-    libpq-dev \
-    && rm -rf /var/lib/apt/lists/*
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
 
 WORKDIR /app
 
-# Копируем только файл зависимостей для кеширования слоев
-COPY requirements.txt /app/
+# System dependencies for scientific/python packages used by recommendation pipeline
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    gcc \
+    g++ \
+    python3-dev \
+    libpq-dev \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
 
-# Устанавливаем Python-зависимости
-RUN pip install --upgrade pip
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt /app/requirements.txt
+RUN pip install --upgrade pip && pip install -r requirements.txt
 
-# Копируем весь проект после установки зависимостей
-COPY . /app/
+COPY . /app
 
-ENV PYTHONUNBUFFERED=1
+RUN chmod +x /app/entrypoint.sh
+
+# Collect static files during image build (uses safe defaults when env vars absent)
+RUN SECRET_KEY=build-only DEBUG=False python manage.py collectstatic --noinput
 
 EXPOSE 8000
 
-CMD ["python", "manage.py", "runserver", "0.0.0.0:8000"]
+ENTRYPOINT ["/app/entrypoint.sh"]
+CMD ["gunicorn", "books_site.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "2", "--timeout", "120"]

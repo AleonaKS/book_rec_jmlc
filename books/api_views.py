@@ -352,3 +352,36 @@ def unsubscribe_cycle(request, cycle_id):
     ).delete()
     return JsonResponse({'status': 'unsubscribed' if deleted else 'not_subscribed'})
 
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def book_recommendations(request, book_id):
+    """Return similar books with a lightweight explanation trace."""
+    book = get_object_or_404(Book, id=book_id)
+    try:
+        from books.recommendations.hybrid import hybrid_recommendations_for_book
+        recs = hybrid_recommendations_for_book(book, top_n=10)
+    except Exception as exc:
+        logger.exception("Recommendation generation failed for book_id=%s", book_id)
+        return Response({'error': 'recommendation_unavailable', 'detail': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    payload = []
+    for rec in recs:
+        reasons = []
+        if rec.genre_id and book.genre_id and rec.genre_id == book.genre_id:
+            reasons.append('same_genre')
+        if book.author.exists() and rec.author.filter(id__in=book.author.values_list('id', flat=True)).exists():
+            reasons.append('same_author')
+        common_tags = rec.tags.filter(id__in=book.tags.values_list('id', flat=True)).exists() if hasattr(rec, 'tags') else False
+        if common_tags:
+            reasons.append('shared_tags')
+        if not reasons:
+            reasons.append('hybrid_similarity')
+        payload.append({
+            'id': rec.id,
+            'title': rec.title,
+            'reason_codes': reasons,
+            'reason': ', '.join(reasons),
+        })
+    return Response({'book_id': book.id, 'title': book.title, 'recommendations': payload})

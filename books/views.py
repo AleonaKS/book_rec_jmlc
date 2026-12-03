@@ -9,6 +9,7 @@ from django.views.decorators.http import require_GET, require_POST
 from django.middleware.csrf import get_token
 from django.db import transaction
 from django.db.models import OuterRef, Subquery, Exists,  Value, BooleanField
+from django.core.cache import cache
 from django.core.paginator import Paginator
 from haystack.query import SearchQuerySet
 from .filters import BookFilter 
@@ -29,55 +30,63 @@ def home_view(request):
     if request.user.is_authenticated:
         user = request.user
         user_views = BookView.objects.filter(user=user).order_by('-viewed_at')
-        recommended_books_all = hybrid_recommendations_for_user(user, top_n=50)
-        try:
-            prefs = user.userpreferences
-            favorite_genres = prefs.favorite_genres.all().values_list('id', flat=True)
-            favorite_tags = prefs.favorite_tags.all().values_list('id', flat=True)
-            popular_cold, new_cold, soon_cold = recommendations_split(user, list(favorite_genres), list(favorite_tags), top_n=50)
-        except UserPreferences.DoesNotExist:
-            popular_cold, new_cold, soon_cold = recommendations_for_user_without_preferences(user, top_n=50)
+        cache_key = f"home:recs:{user.id}"
+        cached = cache.get(cache_key)
+        if cached:
+            recommended_books, popular_books, new_books, soon_books = cached
+        else:
+            recommended_books_all = hybrid_recommendations_for_user(user, top_n=50)
+            try:
+                prefs = user.userpreferences
+                favorite_genres = prefs.favorite_genres.all().values_list('id', flat=True)
+                favorite_tags = prefs.favorite_tags.all().values_list('id', flat=True)
+                popular_cold, new_cold, soon_cold = recommendations_split(
+                    user, list(favorite_genres), list(favorite_tags), top_n=50
+                )
+            except UserPreferences.DoesNotExist:
+                popular_cold, new_cold, soon_cold = recommendations_for_user_without_preferences(user, top_n=50)
 
-        used_ids = set()
-        new_books = [b for b in recommended_books_all if b.new]
-        used_ids.update(b.id for b in new_books)
-        new_candidates = [b for b in new_cold if b.id not in used_ids]
-        new_books.extend(new_candidates)
-        used_ids.update(b.id for b in new_candidates)
- 
-        if len(new_books) < 30:
-            needed = 30 - len(new_books)
-            extra_new = Book.objects.filter(new=True).exclude(id__in=used_ids).order_by('?')[:needed]
-            new_books.extend(extra_new)
-            used_ids.update(b.id for b in extra_new)
+            used_ids = set()
+            new_books = [b for b in recommended_books_all if b.new]
+            used_ids.update(b.id for b in new_books)
+            new_candidates = [b for b in new_cold if b.id not in used_ids]
+            new_books.extend(new_candidates)
+            used_ids.update(b.id for b in new_candidates)
 
-        new_books = new_books[:30]
-        soon_books = [b for b in recommended_books_all if b.soon and b.id not in used_ids]
-        used_ids.update(b.id for b in soon_books)
-        soon_candidates = [b for b in soon_cold if b.id not in used_ids]
-        soon_books.extend(soon_candidates)
-        used_ids.update(b.id for b in soon_candidates)
- 
-        if len(soon_books) < 30:
-            needed = 30 - len(soon_books)
-            extra_soon = Book.objects.filter(soon=True).exclude(id__in=used_ids).order_by('?')[:needed]
-            soon_books.extend(extra_soon)
-            used_ids.update(b.id for b in extra_soon)
+            if len(new_books) < 30:
+                needed = 30 - len(new_books)
+                extra_new = Book.objects.filter(new=True).exclude(id__in=used_ids).order_by('?')[:needed]
+                new_books.extend(extra_new)
+                used_ids.update(b.id for b in extra_new)
 
-        soon_books = soon_books[:30]
-        popular_candidates = [b for b in popular_cold if not b.new and not b.soon and b.id not in used_ids]
-        popular_books = popular_candidates[:30]
-        used_ids.update(b.id for b in popular_books)
- 
-        if len(popular_books) < 30:
-            needed = 30 - len(popular_books)
-            extra_popular = Book.objects.filter(new=False, soon=False).exclude(id__in=used_ids).order_by('?')[:needed]
-            popular_books.extend(extra_popular)
-            used_ids.update(b.id for b in extra_popular)
- 
-        recommended_candidates = [b for b in recommended_books_all if not b.new and not b.soon and b.id not in used_ids]
-        recommended_books = recommended_candidates[:30]
-        used_ids.update(b.id for b in recommended_books)
+            new_books = new_books[:30]
+            soon_books = [b for b in recommended_books_all if b.soon and b.id not in used_ids]
+            used_ids.update(b.id for b in soon_books)
+            soon_candidates = [b for b in soon_cold if b.id not in used_ids]
+            soon_books.extend(soon_candidates)
+            used_ids.update(b.id for b in soon_candidates)
+
+            if len(soon_books) < 30:
+                needed = 30 - len(soon_books)
+                extra_soon = Book.objects.filter(soon=True).exclude(id__in=used_ids).order_by('?')[:needed]
+                soon_books.extend(extra_soon)
+                used_ids.update(b.id for b in extra_soon)
+
+            soon_books = soon_books[:30]
+            popular_candidates = [b for b in popular_cold if not b.new and not b.soon and b.id not in used_ids]
+            popular_books = popular_candidates[:30]
+            used_ids.update(b.id for b in popular_books)
+
+            if len(popular_books) < 30:
+                needed = 30 - len(popular_books)
+                extra_popular = Book.objects.filter(new=False, soon=False).exclude(id__in=used_ids).order_by('?')[:needed]
+                popular_books.extend(extra_popular)
+                used_ids.update(b.id for b in extra_popular)
+
+            recommended_candidates = [b for b in recommended_books_all if not b.new and not b.soon and b.id not in used_ids]
+            recommended_books = recommended_candidates[:30]
+            used_ids.update(b.id for b in recommended_books)
+            cache.set(cache_key, (recommended_books, popular_books, new_books, soon_books), 300)
 
     else:
         # Анонимный пользователь
@@ -85,7 +94,7 @@ def home_view(request):
         if not session_key:
             request.session.create()
             session_key = request.session.session_key
- 
+
         popular_books, new_books, soon_books, recommended_books = recommendations_for_anonymous(session_key)
         user_views = BookView.objects.filter(user__isnull=True, session_key=session_key).order_by('-viewed_at')
 
